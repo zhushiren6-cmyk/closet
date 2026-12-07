@@ -232,3 +232,87 @@ export async function recognizeFortune(s, jpegDataUrl) {
   ], { system: FORTUNE_PROMPT, maxTokens: 800 });
   return parseFortune(content);
 }
+
+// ---------------- batch shopping order classification ----------------
+
+export const ORDER_CLASSIFY_PROMPT = `你是衣橱整理助手。用户会发来一组从购物平台导入的商品清单 JSON（每条包含 i、platform、title、sku）。
+请判断每件商品是否属于可穿戴的服饰单品（上装、下装、连衣裙、外套、鞋子、包、首饰、配饰），并给出衣橱整理字段。
+规则：
+1) keep：只有衣服、裤子、裙子、外套、鞋子、包袋、首饰、帽子/围巾/墨镜/腰带/袜子等可穿戴服饰为 true。食品饮料、美妆护肤、手机壳/数码、家居日用、宠物用品、鞋垫、雨伞、衣架、收纳袋、纸巾、药品等一律 false。
+2) name：12 个字以内，颜色+核心款式（如“黑色宽松连帽卫衣”），去掉品牌、年份和营销词。
+3) cat：只能是 上装、下装、连衣裙、外套、鞋子、包、首饰、配饰 之一（半身裙算下装；水晶/珍珠/项链/手链/戒指/耳饰算首饰）。
+4) color：主色优先看 sku（规格），其次看 title，只能是 黑、白、灰、米、卡其、驼、棕、藏青、牛仔蓝、蓝、绿、红、粉、黄、橙、紫、花色 之一。
+5) warmth：1=薄（夏季）、2=适中（春秋）、3=厚（冬季）。
+6) occasions：从 日常、通勤、约会、运动、正式 中选 1-3 个。
+7) material：仅首饰填写材质或宝石（如“粉晶”“925银”“珍珠”），其他填空字符串。
+8) 若 keep 为 false，可附带简短 reason（例如“日用品”“食品”）。
+
+只输出一个 JSON 对象，不要代码围栏，不要任何解释：
+{"items":[{"i":0,"keep":true,"name":"...","cat":"...","color":"...","warmth":2,"occasions":["日常"],"material":""}]}`;
+
+/** Parses batch order classification output into a Map<index, classifiedObject>. */
+export function parseOrderClassify(content) {
+  const text = String(content).trim();
+  const o = text.indexOf('{'), a = text.indexOf('[');
+  let arr;
+  if (a >= 0 && (o < 0 || a < o)) {
+    try { arr = JSON.parse(text.slice(a, text.lastIndexOf(']') + 1)); }
+    catch { throw new VisionError('模型返回的内容无法解析。', text.slice(0, 600)); }
+  } else {
+    const end = text.lastIndexOf('}');
+    if (o < 0 || end <= o) throw new VisionError('模型没有返回 JSON。', text.slice(0, 600));
+    let obj;
+    try { obj = JSON.parse(text.slice(o, end + 1)); }
+    catch { throw new VisionError('模型返回的 JSON 无法解析。', text.slice(0, 600)); }
+    arr = Array.isArray(obj.items) ? obj.items : [];
+  }
+  const map = new Map();
+  if (!Array.isArray(arr)) return map;
+  for (const it of arr) {
+    if (!it || typeof it !== 'object') continue;
+    const idx = Number(it.i);
+    if (!Number.isInteger(idx) || idx < 0) continue;
+    const keep = Boolean(it.keep);
+    if (!keep) {
+      map.set(idx, { keep: false, reason: String(it.reason ?? it.note ?? '').trim().slice(0, 24) });
+      continue;
+    }
+    const name = String(it.name ?? '').trim().slice(0, 12);
+    const cat = normalizeCat(it.cat || name);
+    const color = normalizeColor(it.color || name);
+    const occ = Array.isArray(it.occasions)
+      ? [...new Set(it.occasions.map(x => String(x).trim()).filter(x => OCCASIONS.includes(x)))].slice(0, 3) : [];
+    map.set(idx, {
+      keep: true,
+      name,
+      cat,
+      color,
+      warmth: Math.min(3, Math.max(1, parseInt(it.warmth, 10) || 2)),
+      occasions: occ.length ? occ : ['日常'],
+      material: cat === '首饰' ? String(it.material ?? '').trim().slice(0, 12) : '',
+    });
+  }
+  return map;
+}
+
+/** Batch-classifies shopping order items using text-only model calls (25 items per chunk). */
+export async function classifyOrders(s, rawItems) {
+  const result = new Map();
+  if (!Array.isArray(rawItems) || !rawItems.length) return result;
+  const CHUNK = 25;
+  for (let start = 0; start < rawItems.length; start += CHUNK) {
+    const payload = rawItems.slice(start, start + CHUNK).map((it, k) => ({
+      i: start + k,
+      platform: String(it.platform ?? ''),
+      title: String(it.rawTitle ?? it.name ?? '').slice(0, 120),
+      sku: String(it.sku ?? '').slice(0, 60),
+    }));
+    const content = await chat(s, JSON.stringify(payload), {
+      system: ORDER_CLASSIFY_PROMPT, maxTokens: 4096, timeoutMs: 60000,
+    });
+    const part = parseOrderClassify(content);
+    for (const [k, v] of part) result.set(k, v);
+  }
+  return result;
+}
+

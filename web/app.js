@@ -1,13 +1,20 @@
 import {
   Cat, OCCASIONS, WARMTH, WEATHER, COLORS, colorOf, weatherOf, warmthLabel, OutfitEngine, dayKey, daysBetween, normalizeColor,
 } from './engine.js';
-import { PROVIDERS, providerOf, missingOf, modelOf, recognize, recognizeFortune, testConnection, chat, VisionError } from './vision.js';
+import { PROVIDERS, providerOf, missingOf, modelOf, recognize, recognizeFortune, testConnection, chat, classifyOrders, VisionError } from './vision.js';
 import { computeFortune } from './fortune.js';
 import { computeDaily, loadLibs, themeOf } from './daily.js';
 import { CITIES, cityOf } from './cities.js';
-import { isAndroid, saveFile, legacyBackup, legacyDone } from './native.js';
+import {
+  isAndroid, canOrderSync, openOrderSync, takePendingOrders, takePendingShare,
+  nativeFetchImage, nativeFetchUrlMeta, saveFile, legacyBackup, legacyDone,
+} from './native.js';
 import { store, imageUrl, putImage, revoke, exportBackup, importBackup, sweepImages } from './db.js';
-import { decode, toDataUrl, toBlob, crop } from './images.js';
+import { decode, toDataUrl, toBlob, crop, dataUrlToBlob, scaleBlob } from './images.js';
+import {
+  SHOP_PLATFORMS, decodeFileText, parseShopInput, classifyOrderItem, isDuplicateOrderItem,
+  buildSyncSnippet, buildBookmarklet, formatCostPerWear,
+} from './shop.js';
 
 // =============================== helpers ===============================
 
@@ -94,11 +101,19 @@ function tile(item, src, style = {}) {
   const t = h('div.tile', { style }, h('span.swatch', { style: { background: colorOf(item.color).hex } }));
   Promise.resolve(src).then(u => {
     if (!u) return;
-    const img = h('img', { alt: '', src: u, onload: () => { t.replaceChildren(img); } });
+    let triedFallback = false;
+    const img = h('img', {
+      alt: '', referrerPolicy: 'no-referrer', src: u,
+      onload: () => { t.replaceChildren(img); },
+      onerror: () => {
+        const fb = item?.source?.imgFallback;
+        if (!triedFallback && fb && fb !== u) { triedFallback = true; img.src = fb; }
+      },
+    });
   });
   return t;
 }
-const itemImage = it => (it.img ? imageUrl(it.id) : null);
+const itemImage = it => (it.img ? imageUrl(it.id) : (it.source?.imgUrl || null));
 
 function chipsSingle(options, value, render = o => o, onChange = () => {}) {
   let cur = value;
@@ -118,7 +133,7 @@ function chipsMulti(options, values, render = o => o) {
 }
 
 /** Item editor as a bottom sheet. [extras]: [{label, danger, run}] shown under the photo. */
-function editor(title, f, src, extras, onSave) {
+function editor(title, f, src, extras, onSave, opts = {}) {
   const close = () => scrim.remove();
   const name = h('input', { value: f.name, maxLength: 20, autocomplete: 'off' });
   const material = h('input', { value: f.material ?? '', maxLength: 12, placeholder: '例如 粉晶、白水晶、黄金、925银、珍珠', autocomplete: 'off' });
@@ -128,24 +143,58 @@ function editor(title, f, src, extras, onSave) {
   const color = chipsSingle(COLORS.map(c => c.name), f.color, n => [h('i.d', { style: { background: colorOf(n).hex } }), n]);
   const warm = chipsSingle(WARMTH, warmthLabel(f.warmth));
   const occ = chipsMulti(OCCASIONS, f.occasions ?? []);
+
+  const s = f.source;
+  const safeUrl = /^https?:\/\//i.test(s?.url ?? '') ? s.url : '';
+  const cpw = formatCostPerWear(s?.price, opts.wearCount ?? 0);
+  const hasMeta = !!(s && (s.platform || s.boughtAt || cpw || s.sku || safeUrl));
+  const metaCard = hasMeta ? h('div.meta-card',
+    (s.platform || s.boughtAt) ? h('div', `来源：${[s.platform, s.boughtAt].filter(Boolean).join(' · ')}`) : null,
+    cpw ? h('div', `价格：${cpw}`) : null,
+    s.sku ? h('div.sub.small', `规格：${s.sku}`) : null,
+    safeUrl ? h('a.link', { href: safeUrl, target: '_blank', rel: 'noopener noreferrer' }, '查看原商品 ↗') : null) : null;
+
+  const srcPlat = h('input', { value: s?.platform ?? '', maxLength: 16, placeholder: '淘宝 / 京东 / 线下', autocomplete: 'off' });
+  const srcPrice = h('input', { type: 'number', step: '0.01', min: '0', value: s?.price ?? '', placeholder: '元', autocomplete: 'off' });
+  const srcDate = h('input', { type: 'date', value: s?.boughtAt ?? '', max: today() });
+
   const scrim = h('div.scrim', { onclick: e => { if (e.target === scrim) close(); } },
     h('div.sheet',
       h('div.row', h('div.grow', { style: { fontSize: '17px', fontWeight: 500 } }, title),
         h('button.link.sub', { onclick: close }, '取消'),
         h('button.link', { style: { marginLeft: '20px' }, onclick: () => {
           close();
-          onSave({ name: name.value.trim() || f.name, cat: cat.get(), color: color.get(),
+          const pVal = parseFloat(srcPrice.value);
+          const price = Number.isFinite(pVal) && pVal > 0 ? Math.round(pVal * 100) / 100 : null;
+          const plat = srcPlat.value.trim();
+          const boughtAt = srcDate.value.trim();
+          const hasHidden = !!(s && (s.sku || s.url || s.orderId || s.rawTitle || s.fp || s.imgUrl || s.imgFallback));
+          const next = {
+            name: name.value.trim() || f.name, cat: cat.get(), color: color.get(),
             warmth: WARMTH.indexOf(warm.get()) + 1, occasions: occ.get(),
-            material: cat.get() === Cat.JEWEL ? material.value.trim() : '' });
+            material: cat.get() === Cat.JEWEL ? material.value.trim() : '',
+          };
+          if (hasHidden || plat || price !== null || boughtAt) {
+            next.source = { ...(s ?? {}), platform: plat, price, boughtAt };
+          } else if (s) {
+            next.source = null;
+          }
+          onSave(next);
         } }, '保存')),
       src ? tile(f, src, { height: '170px', marginTop: '12px' }) : null,
       extras?.length ? h('div.row', { style: { gap: '22px' } },
         extras.map(x => h('button.link.sm', { class: x.danger ? 'warn' : '', onclick: () => { close(); x.run(); } }, x.label))) : null,
+      metaCard,
       h('label.field', h('span', '名称'), name),
       h('div.lbl', '类别'), cat.el, materialField,
       h('div.lbl', '颜色'), color.el,
       h('div.lbl', '厚度'), warm.el,
       h('div.lbl', '适合场合 · 不选 = 都行'), occ.el,
+      h('div.lbl', '购买信息 · 选填'),
+      h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' } },
+        h('label.field', { style: { marginTop: '8px' } }, h('span', '来源平台'), srcPlat),
+        h('label.field', { style: { marginTop: '8px' } }, h('span', '价格（元）'), srcPrice)),
+      h('label.field', { style: { marginTop: '12px' } }, h('span', '购买日期'), srcDate),
       h('div', { style: { height: '10px' } })));
   document.body.append(scrim);
 }
@@ -470,7 +519,7 @@ function renderCloset() {
     put($('p-closet'), head, h('div.empty',
       h('div.serif', { style: { fontSize: '22px' } }, '衣橱还是空的'),
       h('div.sub', { style: { fontSize: '13px', lineHeight: 1.7, marginTop: '14px' } },
-        '选几张购物订单截图，淘宝、京东、拼多多都行，或者直接拍衣服。AI 会认出每一件，分好类，裁出商品图。'),
+        '可直接同步淘宝、京东、拼多多等购物订单，也可以选订单截图或实拍图，自动识别整理入库。'),
       h('button.pill', { style: { width: '200px', marginTop: '28px' }, onclick: askImport }, '导入第一批')));
     return;
   }
@@ -508,10 +557,12 @@ function editItem(it) {
       renderCloset();
     } },
   ], async f => {
-    await store.update({ ...it, ...f });
+    const updated = { ...it, ...f };
+    if (updated.source === null) delete updated.source;
+    await store.update(updated);
     syncOutfit();
     renderCloset();
-  });
+  }, { wearCount: n });
 }
 
 function changePhoto(it) {
@@ -534,7 +585,37 @@ function pickFiles(input, cb) {
   input.click();
 }
 
-async function askImport() {
+function askImport() {
+  const opts = [
+    {
+      title: '同步购物订单',
+      note: canOrderSync ? '内置登录淘宝/京东/拼多多等一键读取' : '浏览器一键提取，或粘贴链接/导入订单',
+      run: openShopSync,
+    },
+    {
+      title: '截图 / 拍照识别',
+      note: '选订单截图或实拍图，AI 自动框选',
+      run: askPhotoImport,
+    },
+  ];
+  if (canOrderSync) {
+    opts.push({
+      title: '粘贴文案 / 导入文件',
+      note: '商品链接、淘口令、CSV / JSON 订单文件',
+      run: () => openShopPaste(),
+    });
+  }
+  const close = () => scrim.remove();
+  const scrim = h('div.scrim', { onclick: e => { if (e.target === scrim) close(); } },
+    h('div.sheet',
+      h('div.eyebrow', { style: { margin: '6px 0 6px' } }, '导入衣物'),
+      opts.map(o => h('button.opt', { style: { display: 'block' }, onclick: () => { close(); o.run(); } },
+        h('div', { style: { fontWeight: 500 } }, o.title),
+        h('div.sub.small', { style: { marginTop: '3px' } }, o.note)))));
+  document.body.append(scrim);
+}
+
+async function askPhotoImport() {
   const miss = missingOf(settings, providerOf(settings.provider));
   if (!miss) { pickFiles($('pick'), fs => openImport(fs.slice(0, 10), false)); return; }
   const scrim = h('div.scrim.center', h('div.modal',
@@ -546,6 +627,391 @@ async function askImport() {
       h('button.link', { onclick: () => { scrim.remove(); pickFiles($('pick'), fs => openImport(fs.slice(0, 10), true)); } }, '手动添加'),
       h('button.link', { onclick: () => { scrim.remove(); show('settings'); } }, '去设置'))));
   document.body.append(scrim);
+}
+
+// =============================== 购物数据同步 ===============================
+
+let extractorSrcP = null;
+const loadExtractorSrc = () => (extractorSrcP ??= fetch('shop-extractor.js').then(r => {
+  if (!r.ok) throw new Error(r.status);
+  return r.text();
+}).catch(e => { extractorSrcP = null; throw e; }));
+
+async function copyTextSafe(text) {
+  try {
+    if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(text); return true; }
+  } catch { /* fallback below */ }
+  const ta = h('textarea', { value: text, style: { position: 'fixed', opacity: 0 } });
+  document.body.append(ta); ta.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch { ok = false; }
+  ta.remove();
+  return ok;
+}
+
+function shopPasteBlock(close, initialText = '') {
+  const ta = h('textarea', {
+    value: initialText,
+    placeholder: '粘贴同步脚本复制的 JSON、淘宝/京东/拼多多分享口令、商品链接，或购物清单…',
+  });
+  const parseAndGo = raw => {
+    const { platform, items } = parseShopInput(raw);
+    if (!items.length) { toast('没认出商品数据，请检查内容'); return; }
+    close();
+    openOrderImport(items, { title: platform ? `${platform}导入` : '确认导入商品' });
+  };
+  return [
+    h('label.field', h('span', '粘贴数据或导入文件'), ta,
+      h('small', '支持淘宝/京东/拼多多分享口令、商品链接、本工具导出的 JSON，或支付宝/微信/购物网站导出的 CSV。')),
+    h('div.row', { style: { gap: '12px', marginTop: '14px', flexWrap: 'wrap' } },
+      h('button.link.sm', { onclick: async () => {
+        try {
+          const t = await navigator.clipboard?.readText?.();
+          if (t) { ta.value = t; toast('已读取剪贴板'); }
+          else toast('请长按输入框手动粘贴');
+        } catch { toast('请长按输入框手动粘贴'); }
+      } }, '从剪贴板粘贴'),
+      h('button.link.sm', { onclick: () => pickFiles($('pickShop'), async ([file]) => {
+        try { parseAndGo(decodeFileText(await file.arrayBuffer())); }
+        catch { toast('文件读取失败'); }
+      }) }, '导入文件 (CSV/JSON)'),
+      h('div.grow'),
+      h('button.pill.sm', { onclick: () => parseAndGo(ta.value) }, '解析并导入')),
+  ];
+}
+
+function openShopPaste(initialText = '') {
+  subScreen('粘贴或导入订单', (redraw, close) => shopPasteBlock(close, initialText));
+}
+
+function openShopSync() {
+  if (canOrderSync) {
+    subScreen('同步购物订单', (redraw, close) => {
+      const customUrl = h('input', { type: 'url', placeholder: '输入任意购物网站网址，例如 https://...', autocomplete: 'off', autocapitalize: 'off', spellcheck: false });
+      const goCustom = () => {
+        let u = customUrl.value.trim();
+        if (!u) return;
+        if (!/^https?:\/\//i.test(u)) u = `https://${u}`;
+        if (!/^https?:\/\/[^/\s]+/i.test(u)) { toast('请输入正确的网址'); return; }
+        close();
+        openOrderSync({ id: 'custom', name: '网页同步', url: u, desktopUrl: '' });
+      };
+      return [
+        h('div.sub.small', { style: { lineHeight: 1.7, marginTop: '4px' } },
+          '在内置浏览器里登录购物平台，打开「已买到的宝贝 / 我的订单」，滑一滑加载商品后点底部「读取本页」，可翻页累计多条再一次导入。'),
+        h('div.group', h('div.eyebrow', '选择平台'),
+          SHOP_PLATFORMS.map(p => cell(p.name, p.note, () => { close(); openOrderSync(p); }))),
+        h('div.eyebrow', { style: { marginTop: '28px' } }, '自定义网址'),
+        h('div.row', { style: { gap: '10px', marginTop: '10px' } },
+          h('div.grow', { style: { minWidth: 0 } }, h('label.field', { style: { marginTop: 0 } }, customUrl)),
+          h('button.pill.sm', { onclick: goCustom }, '打开')),
+        h('div.group', h('div.eyebrow', '其他方式'),
+          cell('导入订单文件 / 粘贴商品链接', 'CSV、JSON、淘口令', () => { close(); openShopPaste(); })),
+      ];
+    });
+    return;
+  }
+
+  subScreen('同步购物订单', (redraw, close) => {
+    const bmk = h('a.bookmarklet', {
+      href: '#closet-sync',
+      onclick: e => { e.preventDefault(); toast('请把这个按钮拖到电脑浏览器书签栏使用'); },
+    }, '拖到书签栏：衣橱同步');
+    loadExtractorSrc().then(src => { bmk.href = buildBookmarklet(src); }).catch(() => {});
+
+    const copyBtn = h('button.pill.sm', { onclick: async () => {
+      try {
+        const src = await loadExtractorSrc();
+        const ok = await copyTextSafe(buildSyncSnippet(src));
+        toast(ok ? '已复制提取脚本' : '复制失败，请重试');
+      } catch { toast('提取脚本加载失败'); }
+    } }, '复制提取脚本');
+
+    return [
+      h('div.eyebrow', { style: { marginTop: '12px' } }, '方式一 · 浏览器一键提取（淘宝 / 京东 / 拼多多等）'),
+      h('div.sub.small', { style: { lineHeight: 1.75, marginTop: '8px', whiteSpace: 'pre-line' } },
+        '1. 复制下方脚本，或把按钮拖到电脑浏览器书签栏。\n2. 打开任意购物网站订单页，在控制台运行脚本或点击书签。\n3. 在页面浮窗里点「复制同步数据」或「下载 JSON」，回这里粘贴或导入。',
+      ),
+      h('div.row', { style: { gap: '10px', marginTop: '12px', flexWrap: 'wrap' } }, copyBtn, bmk),
+      h('div.eyebrow', { style: { marginTop: '28px' } }, '方式二 · 粘贴数据或导入文件'),
+      ...shopPasteBlock(close),
+    ];
+  });
+}
+
+function openOrderImport(rawItems, opts = {}) {
+  let closed = false;
+  let aiStatus = 'idle'; // idle | busy | done | fail
+  let showSkipped = false;
+  const createdUrls = [];
+
+  const body = h('div.body');
+  const summary = h('div.grow.sub.small');
+  const save = h('button.pill', { style: { width: '170px' }, onclick: commit }, '入库');
+  const screen = h('div.screen', body, h('div.bar', summary, save));
+  document.body.append(screen);
+  history.pushState({ screen: 'order-import' }, '');
+  const onPop = () => { tryClose(true); };
+  addEventListener('popstate', onPop);
+
+  const seenBatchFp = new Set();
+  const drafts = rawItems.map((raw, idx) => {
+    const cls = classifyOrderItem(raw);
+    const dup = isDuplicateOrderItem(cls, store.items) || (cls.source.fp && seenBatchFp.has(cls.source.fp));
+    if (cls.source.fp) seenBatchFp.add(cls.source.fp);
+    return {
+      idx,
+      raw: { ...raw },
+      ...cls,
+      dup,
+      selected: cls.keep && !dup,
+      note: dup ? '可能重复：已有同款单品，默认跳过' : '',
+      blob: null,
+      previewUrl: cls.source.imgUrl || cls.source.imgFallback || '',
+      edited: false,
+    };
+  });
+
+  const selectedCount = () => drafts.filter(d => d.keep && d.selected).length;
+
+  async function tryClose(fromPop = false) {
+    const n = selectedCount();
+    if (n && !(await confirmBox(`放弃这 ${n} 件？`, '还没入库，退出后本次读取结果不会保存。', '放弃', true))) {
+      if (fromPop) history.pushState({ screen: 'order-import' }, '');
+      return;
+    }
+    finish(fromPop);
+  }
+
+  function finish(fromPop) {
+    closed = true;
+    removeEventListener('popstate', onPop);
+    createdUrls.forEach(u => URL.revokeObjectURL(u));
+    screen.remove();
+    if (!fromPop) history.back();
+    show(page);
+  }
+
+  function render() {
+    if (closed) return;
+    const y = body.scrollTop;
+    const kept = drafts.filter(d => d.keep);
+    const skipped = drafts.filter(d => !d.keep);
+    const chosen = kept.filter(d => d.selected).length;
+    const allSelected = kept.length > 0 && chosen === kept.length;
+
+    const aiBanner = aiStatus === 'busy'
+      ? h('div.status.busy', h('i'), h('span', '正在用 AI 精准识别服饰与颜色…'))
+      : aiStatus === 'fail'
+      ? h('div.status', h('i'), h('span', '已用本地规则快速分类（AI 分类未连通，可点击单行微调）'))
+      : null;
+
+    const toggleRow = kept.length ? h('div.row', { style: { marginTop: '14px', paddingBottom: '8px', borderBottom: '1px solid var(--line)' } },
+      h('div.sub.small.grow', `识别出 ${kept.length} 件服饰，已选 ${chosen} 件`),
+      h('button.link.sm', { onclick: () => {
+        const next = !allSelected;
+        kept.forEach(d => { d.selected = next; });
+        render();
+      } }, allSelected ? '全不选' : '全选')) : null;
+
+    const keptRows = kept.map(d => {
+      const attrs = `${d.cat} · ${d.color} · ${warmthLabel(d.warmth)}${d.occasions.length ? ' · ' + d.occasions.join('/') : ''}`;
+      const meta = [d.source?.platform, d.source?.price ? `¥${d.source.price}` : '', d.source?.boughtAt, d.source?.sku].filter(Boolean).join(' · ');
+      return h('div.list-row', { class: d.selected ? '' : 'off', onclick: e => {
+        if (e.target.closest('button')) return;
+        editor('修改单品', d, d.previewUrl, [], f => {
+          Object.assign(d, f);
+          if (!d.source) d.source = {};
+          d.edited = true;
+          render();
+        }, { wearCount: 0 });
+      } },
+        tile(d, d.previewUrl),
+        h('div.grow',
+          h('div', { style: { fontSize: '15px' } }, d.name),
+          h('div.sub.small', { style: { marginTop: '4px' } }, attrs),
+          meta ? h('div.tiny.sub', { style: { marginTop: '4px', lineHeight: 1.5 } }, meta) : null,
+          d.note ? h('div.warn', { style: { fontSize: '11px', marginTop: '4px' } }, d.note) : null),
+        h('button.check', { class: d.selected ? 'on' : '', onclick: () => { d.selected = !d.selected; render(); } }, h('i', d.selected ? '✓' : '')));
+    });
+
+    const skippedSection = skipped.length ? [
+      h('button.skipped-toggle', { onclick: () => { showSkipped = !showSkipped; render(); } },
+        `已自动跳过 ${skipped.length} 件非服饰 ${showSkipped ? '▴' : '▾'}`),
+      ...(showSkipped ? skipped.map(d => h('div.list-row', { class: 'off' },
+        tile(d, d.previewUrl),
+        h('div.grow',
+          h('div', { style: { fontSize: '14px' } }, d.source?.rawTitle || d.name),
+          h('div.tiny.sub', { style: { marginTop: '4px' } }, d.skipReason || '非服饰类商品')),
+        h('button.link.sm', { onclick: () => {
+          d.keep = true; d.selected = true; d.edited = true; d.note = '';
+          render();
+        } }, '保留为衣物'))) : []),
+    ] : [];
+
+    put(body,
+      h('button.back', { onclick: () => tryClose() }, '←'),
+      h('div.serif', { style: { fontSize: '28px', marginTop: '12px' } }, opts.title || '确认导入商品'),
+      h('div.sub', { style: { fontSize: '13px', marginTop: '8px' } },
+        '已自动过滤日用品与重复订单。点一行可修改名称、类别或价格，核对后入库。'),
+      aiBanner,
+      toggleRow,
+      kept.length ? keptRows : h('div.empty', { style: { paddingTop: '40px' } }, h('div.sub', '没有识别到可入库的服饰单品，可以展开下方被跳过的商品手动保留。')),
+      ...skippedSection);
+    body.scrollTop = y;
+
+    summary.textContent = `已选 ${chosen} 件`;
+    save.textContent = chosen ? `入库 ${chosen} 件` : '入库';
+    save.disabled = !chosen;
+  }
+
+  async function downloadDraftImg(d) {
+    if (closed || d.blob) return;
+    const u = d.source.imgUrl || d.source.imgFallback;
+    if (!u) return;
+    try {
+      let rawBlob = null;
+      if (u.startsWith('data:image/')) {
+        rawBlob = dataUrlToBlob(u);
+      } else if (isAndroid) {
+        const res = await nativeFetchImage(d.source.imgUrl || u, d.source.imgFallback || '', d.source.url || '');
+        if (res.status >= 200 && res.status < 300 && res.text?.startsWith('data:image/')) {
+          rawBlob = dataUrlToBlob(res.text);
+        }
+      } else {
+        for (const cand of [d.source.imgUrl, d.source.imgFallback].filter(Boolean)) {
+          try {
+            const r = await fetch(cand, { referrerPolicy: 'no-referrer' });
+            if (r.ok) { rawBlob = await r.blob(); break; }
+          } catch { /* CORS blocked, leave remote previewUrl */ }
+        }
+      }
+      if (!rawBlob || closed) return;
+      d.blob = await scaleBlob(rawBlob, 640);
+      const objUrl = URL.createObjectURL(d.blob);
+      createdUrls.push(objUrl);
+      d.previewUrl = objUrl;
+      render();
+    } catch { /* keep remote previewUrl or color swatch */ }
+  }
+
+  async function runWorkers(list, limit, fn) {
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(limit, list.length) }, async () => {
+      while (!closed && cursor < list.length) {
+        const cur = list[cursor++];
+        await fn(cur);
+      }
+    });
+    await Promise.all(workers);
+  }
+
+  async function runEnrichAndClassify() {
+    const needMeta = canOrderSync ? drafts.filter(d => d.raw.url && (!d.raw.imgUrl || d.raw.rawTitle === d.raw.url)) : [];
+    const directImgs = drafts.filter(d => (d.source.imgUrl || d.source.imgFallback) && !needMeta.includes(d));
+
+    const imgPromise = runWorkers(directImgs, 4, downloadDraftImg);
+
+    if (needMeta.length) {
+      await runWorkers(needMeta, 3, async d => {
+        try {
+          const meta = await nativeFetchUrlMeta(d.raw.url);
+          if (closed) return;
+          if (meta.title && d.raw.rawTitle === d.raw.url) d.raw.rawTitle = meta.title;
+          if (meta.imgUrl && !d.raw.imgUrl) d.raw.imgUrl = meta.imgUrl;
+          if (meta.price && !d.raw.price) d.raw.price = meta.price;
+          if (meta.url) d.raw.url = meta.url;
+          if (!d.edited) {
+            const cls = classifyOrderItem(d.raw);
+            Object.assign(d, cls);
+            d.dup = isDuplicateOrderItem(cls, store.items);
+            d.selected = cls.keep && !d.dup;
+            d.note = d.dup ? '可能重复：已有同款单品，默认跳过' : '';
+          } else {
+            d.source = { ...d.source, imgUrl: d.raw.imgUrl || d.source.imgUrl, price: d.source.price ?? d.raw.price ?? null, url: d.raw.url || d.source.url };
+          }
+          d.previewUrl = d.source.imgUrl || d.source.imgFallback || d.previewUrl;
+          render();
+          downloadDraftImg(d);
+        } catch { /* keep pasted title/url */ }
+      });
+    }
+
+    if (!closed && !missingOf(settings, providerOf(settings.provider)) && drafts.length) {
+      aiStatus = 'busy';
+      render();
+      try {
+        const aiMap = await classifyOrders(settings, drafts.map(d => d.raw));
+        if (!closed) {
+          const batchSeen = new Set();
+          for (const d of drafts) {
+            if (d.edited) {
+              if (d.source?.fp) batchSeen.add(d.source.fp);
+              continue;
+            }
+            const ai = aiMap.get(d.idx);
+            if (ai) {
+              if (!ai.keep) {
+                d.keep = false;
+                d.selected = false;
+                d.skipReason = ai.reason || '非服饰';
+              } else {
+                d.keep = true;
+                if (ai.name) d.name = ai.name;
+                d.cat = ai.cat;
+                d.color = ai.color;
+                d.warmth = ai.warmth;
+                d.occasions = ai.occasions;
+                d.material = ai.material;
+                d.dup = isDuplicateOrderItem(d, store.items) || (d.source.fp && batchSeen.has(d.source.fp));
+                d.selected = !d.dup;
+                d.note = d.dup ? '可能重复：已有同款单品，默认跳过' : '';
+              }
+            }
+            if (d.source?.fp) batchSeen.add(d.source.fp);
+          }
+          aiStatus = 'done';
+          render();
+        }
+      } catch {
+        if (!closed) { aiStatus = 'fail'; render(); }
+      }
+    }
+
+    await imgPromise;
+  }
+
+  async function commit() {
+    const chosen = drafts.filter(d => d.keep && d.selected);
+    if (!chosen.length) return;
+    save.disabled = true;
+    const now = Date.now();
+    const items = [];
+    for (const [i, d] of chosen.entries()) {
+      const id = uid();
+      if (d.blob) await putImage(id, d.blob);
+      items.push({
+        id,
+        name: d.name,
+        cat: d.cat,
+        color: d.color,
+        warmth: d.warmth,
+        occasions: d.occasions,
+        material: d.cat === Cat.JEWEL ? (d.material ?? '') : '',
+        img: !!d.blob,
+        added: now + i,
+        source: d.source,
+      });
+    }
+    await store.add(items);
+    navigator.storage?.persist?.().catch(() => {});
+    toast(`已入库 ${items.length} 件`);
+    page = 'closet';
+    finish(false);
+  }
+
+  render();
+  runEnrichAndClassify();
 }
 
 // =============================== 导入 ===============================
@@ -923,9 +1389,13 @@ function dataPage(redraw) {
   const all = store.items, last = store.lastWorn(), t = today();
   const idle = all.filter(i => !last[i.id]).length;
   const stale = all.filter(i => last[i.id] && daysBetween(last[i.id], t) > 30).length;
+  const priced = all.filter(i => Number(i.source?.price) > 0);
+  const totalSpend = priced.reduce((s, i) => s + Number(i.source.price), 0);
   return [
     h('div', { style: { fontSize: '15px', marginTop: '16px', lineHeight: 1.7 } },
-      all.length ? `共 ${all.length} 件，${idle} 件从没穿过，${stale} 件超过 30 天没穿。` : '衣橱还是空的。'),
+      all.length
+        ? `共 ${all.length} 件，${idle} 件从没穿过，${stale} 件超过 30 天没穿。` + (priced.length ? `已记价格 ${priced.length} 件，合计 ¥${Math.round(totalSpend)}。` : '')
+        : '衣橱还是空的。'),
     h('div.group',
       cell('导出备份', '', doExport),
       cell('导入备份', '', () => pickFiles($('pickBackup'), async ([f]) => {
@@ -1082,6 +1552,38 @@ window.closetBack = () => {
   return false;
 };
 
+let appReady = false;
+function consumeNativeSync() {
+  if (!appReady) return;
+  const ordersRaw = takePendingOrders();
+  if (ordersRaw) {
+    try {
+      const { platform, items } = parseShopInput(ordersRaw);
+      if (items.length) openOrderImport(items, { title: platform ? `${platform}订单` : '同步的订单' });
+      else toast('没有读取到商品');
+    } catch { toast('订单数据解析失败'); }
+    return;
+  }
+  const shareRaw = takePendingShare();
+  if (shareRaw) {
+    try {
+      const data = JSON.parse(shareRaw);
+      if (data.type === 'text' && data.text) {
+        const { platform, items } = parseShopInput(data.text);
+        if (items.length) openOrderImport(items, { title: platform ? `${platform}分享` : '分享导入' });
+        else openShopPaste(data.text);
+      } else if (data.type === 'images' && Array.isArray(data.images) && data.images.length) {
+        const blobs = data.images.slice(0, 10).map(u => dataUrlToBlob(u));
+        const manual = !!missingOf(settings, providerOf(settings.provider));
+        if (manual) toast('未配置识别模型，请手动框选');
+        openImport(blobs, manual);
+      }
+    } catch { toast('分享内容读取失败'); }
+  }
+}
+window.__closetOrdersReady = consumeNativeSync;
+window.__closetShareReady = consumeNativeSync;
+
 // =============================== start ===============================
 
 (async () => {
@@ -1095,6 +1597,8 @@ window.closetBack = () => {
   await migrateLegacy();
   await ensureLibs();
   show(store.items.length ? 'today' : 'closet');
+  appReady = true;
+  consumeNativeSync();
   if (!isAndroid && 'serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
     // A new version takes over in the background; reload once so it shows now, unless something is open.
     const hadController = !!navigator.serviceWorker.controller;

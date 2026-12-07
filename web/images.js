@@ -48,3 +48,31 @@ export function crop(src, box) {
   g.drawImage(src, l, t, w, h, 0, 0, c.width, c.height);
   return c;
 }
+
+/** Converts a base64 data URL into a Blob without using fetch(). */
+export function dataUrlToBlob(dataUrl) {
+  const s = String(dataUrl ?? '');
+  const comma = s.indexOf(',');
+  if (!s.startsWith('data:') || comma < 0) throw new Error('无效图片数据');
+  const meta = s.slice(5, comma);
+  const type = meta.split(';')[0] || 'image/jpeg';
+  const bin = atob(s.slice(comma + 1));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new Blob([bytes], { type });
+}
+
+/** Scales an image Blob to <= maxSide px on the long side and encodes as JPEG. */
+export async function scaleBlob(blob, maxSide = 640) {
+  const src = await decode(blob);
+  const s = Math.min(1, maxSide / Math.max(src.width, src.height));
+  if (s >= 1) return toBlob(src, 0.88);
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(src.width * s));
+  c.height = Math.max(1, Math.round(src.height * s));
+  const g = c.getContext('2d');
+  g.imageSmoothingQuality = 'high';
+  g.drawImage(src, 0, 0, c.width, c.height);
+  return toBlob(c, 0.88);
+}
+

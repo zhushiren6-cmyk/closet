@@ -164,3 +164,12 @@ nav.tabs-bottom button.on::after { background: var(--accent); }
 /* White product-photo backgrounds melt into the backdrop instead of reading as a card in a card.
    The backdrop stays light in dark mode too, so this works in both. */
 .tile img { mix-blend-mode: multiply; }
+
+/* shopping sync & provenance */
+.field textarea { width: 100%; min-height: 112px; border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; background: transparent; outline: none; font-size: 14px; line-height: 1.5; resize: vertical; }
+.field textarea:focus { border-color: var(--ink); }
+.meta-card { margin-top: 14px; padding: 12px 14px; border-radius: 8px; background: var(--tile); font-size: 13px; line-height: 1.65; }
+.meta-card a.link { display: inline-block; padding: 4px 0 0; font-size: 12px; }
+.bookmarklet { display: inline-flex; align-items: center; height: 34px; padding: 0 14px; border-radius: 17px; background: var(--accentSoft); color: var(--accent); font-size: 12px; font-weight: 500; text-decoration: none; cursor: grab; }
+.skipped-toggle { width: 100%; text-align: left; padding: 14px 0; font-size: 13px; color: var(--sub); border-top: 1px solid var(--line); margin-top: 16px; }
+
